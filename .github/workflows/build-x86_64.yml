@@ -1,0 +1,242 @@
+
+name: Build Linux x86_64 Final (CentOS 7)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Pull Build and Test Images
+        run: |
+          docker pull --platform linux/amd64 \
+            quay.io/pypa/manylinux2014_x86_64
+
+          docker pull --platform linux/amd64 \
+            centos:centos7.9.2009
+
+      - name: Build x86_64 Package
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -v "${{ github.workspace }}:/ws" \
+            -w /ws \
+            quay.io/pypa/manylinux2014_x86_64 \
+            /bin/bash -c '
+              set -e
+
+              export PATH=/opt/python/cp310-cp310/bin:$PATH
+
+              echo "===== Build Environment ====="
+
+              uname -m
+              getconf GNU_LIBC_VERSION
+              python --version
+
+              test "$(uname -m)" = "x86_64"
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+
+              echo "===== Install Dependencies ====="
+
+              python -m pip install --upgrade pip
+
+              python -m pip install \
+                -r requirements_linux.txt
+
+              python -m pip install \
+                pyinstaller --no-binary pyinstaller
+
+              python -m pip check
+
+              echo "===== Dependency Check ====="
+
+              python -m py_compile main.py
+
+              python -c "import numpy; print(numpy.__version__)"
+
+              python -c "import scipy; print(scipy.__version__)"
+
+              python -c "from scipy.optimize import milp, Bounds; r=milp(c=[-1.0],integrality=[1],bounds=Bounds([0.0],[5.0])); assert r.success and abs(r.x[0]-5)<1e-6; print(\"MILP solve OK:\",r.x)"
+
+              python -m pip freeze
+              python -m PyInstaller --version
+
+              echo "===== Source Version ====="
+
+              grep -n BUILD_VERSION main.py
+              sha256sum main.py
+
+              echo "===== PyInstaller Build ====="
+
+              python -m PyInstaller \
+                --noconfirm \
+                --onedir \
+                --clean \
+                --collect-all scipy \
+                --collect-all uvicorn \
+                --collect-all fastapi \
+                --collect-all pydantic \
+                --hidden-import=uvicorn.logging \
+                --hidden-import=uvicorn.loops.auto \
+                --hidden-import=uvicorn.protocols.http.auto \
+                --hidden-import=uvicorn.lifespan.on \
+                --name railway_app_x86_64 \
+                main.py
+
+              APP=dist/railway_app_x86_64
+
+              echo "===== C++ Runtime Check ====="
+
+              if [ ! -f "$APP/_internal/libstdc++.so.6" ]; then
+                LIBSTDCPP=$(g++ -print-file-name=libstdc++.so.6)
+
+                test -f "$LIBSTDCPP"
+
+                cp -L "$LIBSTDCPP" \
+                  "$APP/_internal/libstdc++.so.6"
+              fi
+
+              echo "===== Binary Architecture ====="
+
+              readelf -h "$APP/railway_app_x86_64"
+
+              readelf -h "$APP/railway_app_x86_64" \
+                | grep -q "X86-64"
+
+              echo "===== GLIBC Compatibility ====="
+
+              find "$APP" -type f \
+                -exec readelf --version-info {} \; 2>/dev/null \
+                | grep -oE "GLIBC_[0-9]+(\.[0-9]+)+" \
+                | sort -Vu > /tmp/glibc_versions.txt
+
+              cat /tmp/glibc_versions.txt
+
+              MAX_GLIBC=$(tail -n 1 /tmp/glibc_versions.txt)
+
+              test -n "$MAX_GLIBC"
+
+              echo "Maximum GLIBC symbol: $MAX_GLIBC"
+
+              test "$(printf "%s\n" "$MAX_GLIBC" GLIBC_2.17 | sort -V | tail -n 1)" = "GLIBC_2.17"
+
+              echo "===== Build Output ====="
+
+              chmod -R 755 "$APP"
+
+              ls -lah "$APP"
+              du -sh "$APP"
+
+              echo "===== Create Final Package ====="
+
+              tar -czf dist/railway_app_x86_64.tar.gz \
+                -C dist railway_app_x86_64
+
+              chmod 644 dist/railway_app_x86_64.tar.gz
+
+              sha256sum dist/railway_app_x86_64.tar.gz
+            '
+
+      - name: Test Final Package in Offline CentOS 7
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            --network none \
+            -v "${{ github.workspace }}:/ws:ro" \
+            centos:centos7.9.2009 \
+            /bin/bash -c '
+              set -e
+
+              echo "===== Target Environment ====="
+
+              cat /etc/os-release
+              uname -m
+              getconf GNU_LIBC_VERSION
+
+              test "$(uname -m)" = "x86_64"
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+
+              echo "===== Extract Final Package ====="
+
+              mkdir -p /tmp/railway_test
+
+              tar -xzf /ws/dist/railway_app_x86_64.tar.gz \
+                -C /tmp/railway_test
+
+              cd /tmp/railway_test/railway_app_x86_64
+
+              echo "===== Start Packaged Application ====="
+
+              ./railway_app_x86_64 &
+
+              APP_PID=$!
+
+              cleanup() {
+                kill "$APP_PID" 2>/dev/null || true
+                wait "$APP_PID" 2>/dev/null || true
+
+                if [ -f railway_service.log ]; then
+                  echo "===== Application Log ====="
+                  tail -n 100 railway_service.log
+                fi
+              }
+
+              trap cleanup EXIT
+
+              echo "===== Wait for Health Endpoint ====="
+
+              READY=0
+
+              for i in $(seq 1 60); do
+                if curl -fsS \
+                  http://127.0.0.1:2376/health \
+                  > /tmp/health.json; then
+
+                  READY=1
+                  break
+                fi
+
+                if ! kill -0 "$APP_PID" 2>/dev/null; then
+                  echo "Application exited unexpectedly"
+                  exit 1
+                fi
+
+                sleep 1
+              done
+
+              test "$READY" = "1"
+
+              cat /tmp/health.json
+
+              echo "===== Test Optimization Endpoint ====="
+
+              test -f /ws/payload_test_1027.json
+
+              curl -fsS \
+                --max-time 600 \
+                -X POST \
+                http://127.0.0.1:2376/api/v1/optimize \
+                -H "Content-Type: application/json" \
+                --data-binary @/ws/payload_test_1027.json \
+                > /tmp/result.json
+
+              cat /tmp/result.json
+
+              echo "===== Validate Optimization Result ====="
+
+              python -c "import json; r=json.load(open(\"/tmp/result.json\")); assert r.get(\"code\")==0, r; assert r[\"data\"][\"total_SC_used\"]>0; assert len(r[\"data\"][\"SC_list\"])==r[\"data\"][\"total_SC_used\"]; print(\"Optimization test PASS\")"
+
+              echo "===== Offline CentOS 7 Test PASS ====="
+            '
+
+      - name: Upload Finished x86_64 Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: railway-x86_64-binary
+          path: dist/railway_app_x86_64.tar.gz
+          if-no-files-found: error
