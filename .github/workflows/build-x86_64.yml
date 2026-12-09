@@ -2,11 +2,14 @@
 name: Build Linux x86_64 Final (CentOS 7)
 
 on:
+  push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout Code
@@ -29,42 +32,83 @@ jobs:
             quay.io/pypa/manylinux2014_x86_64 \
             /bin/bash -c '
               set -e
-
-              export PATH=/opt/python/cp310-cp310/bin:$PATH
+              set -o pipefail
 
               echo "===== Build Environment ====="
 
               uname -m
               getconf GNU_LIBC_VERSION
-              python --version
 
               test "$(uname -m)" = "x86_64"
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
 
+              echo "===== Build Shared Python 3.10 ====="
+
+              PY_VERSION=3.10.22
+              PY_PREFIX=/opt/python-shared
+
+              cd /tmp
+
+              curl -fL --retry 3 \
+                "https://www.python.org/ftp/python/$PY_VERSION/Python-$PY_VERSION.tar.xz" \
+                -o python-source.tar.xz
+
+              tar -xf python-source.tar.xz
+
+              cd "Python-$PY_VERSION"
+
+              ./configure \
+                --prefix="$PY_PREFIX" \
+                --enable-shared \
+                --with-ensurepip=install \
+                LDFLAGS="-Wl,-rpath,$PY_PREFIX/lib"
+
+              make -j"$(nproc)"
+              make install
+
+              export PATH="$PY_PREFIX/bin:$PATH"
+              export LD_LIBRARY_PATH="$PY_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+
+              echo "===== Shared Python Check ====="
+
+              python3.10 --version
+
+              test -f "$PY_PREFIX/lib/libpython3.10.so.1.0"
+
+              ls -lh "$PY_PREFIX/lib/libpython3.10.so.1.0"
+
+              python3.10 -c "import sysconfig; assert sysconfig.get_config_var(\"Py_ENABLE_SHARED\")==1; print(\"Python shared library OK\")"
+
+              python3.10 -c "import ssl, ctypes, zlib, bz2, lzma; print(\"Python standard libraries OK\")"
+
+              cd /ws
+
               echo "===== Install Dependencies ====="
 
-              python -m pip install --upgrade pip
+              python3.10 -m pip install --upgrade pip
 
-              python -m pip install \
+              python3.10 -m pip install \
                 -r requirements_linux.txt
 
-              python -m pip install \
-                pyinstaller --no-binary pyinstaller
+              python3.10 -m pip install \
+                --no-binary pyinstaller \
+                pyinstaller==6.22.3 \
+                pyinstaller-hooks-contrib==2026.11
 
-              python -m pip check
+              python3.10 -m pip check
 
               echo "===== Dependency Check ====="
 
-              python -m py_compile main.py
+              python3.10 -m py_compile main.py
 
-              python -c "import numpy; print(numpy.__version__)"
+              python3.10 -c "import numpy; print(numpy.__version__)"
 
-              python -c "import scipy; print(scipy.__version__)"
+              python3.10 -c "import scipy; print(scipy.__version__)"
 
-              python -c "from scipy.optimize import milp, Bounds; r=milp(c=[-1.0],integrality=[1],bounds=Bounds([0.0],[5.0])); assert r.success and abs(r.x[0]-5)<1e-6; print(\"MILP solve OK:\",r.x)"
+              python3.10 -c "from scipy.optimize import milp, Bounds; r=milp(c=[-1.0],integrality=[1],bounds=Bounds([0.0],[5.0])); assert r.success and abs(r.x[0]-5)<1e-6; print(\"MILP solve OK:\",r.x)"
 
-              python -m pip freeze
-              python -m PyInstaller --version
+              python3.10 -m pip freeze
+              python3.10 -m PyInstaller --version
 
               echo "===== Source Version ====="
 
@@ -73,7 +117,7 @@ jobs:
 
               echo "===== PyInstaller Build ====="
 
-              python -m PyInstaller \
+              python3.10 -m PyInstaller \
                 --noconfirm \
                 --onedir \
                 --clean \
@@ -89,6 +133,10 @@ jobs:
                 main.py
 
               APP=dist/railway_app_x86_64
+
+              echo "===== Python Runtime Check ====="
+
+              test -f "$APP/_internal/libpython3.10.so.1.0"
 
               echo "===== C++ Runtime Check ====="
 
