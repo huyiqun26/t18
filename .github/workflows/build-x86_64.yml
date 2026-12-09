@@ -42,6 +42,41 @@ jobs:
               test "$(uname -m)" = "x86_64"
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
 
+              echo "===== Build OpenSSL ====="
+
+              SSL_VERSION=3.0.18
+              SSL_PREFIX=/opt/openssl-custom
+
+              cd /tmp
+
+              curl -fL --retry 3 \
+                "https://github.com/openssl/openssl/releases/download/openssl-$SSL_VERSION/openssl-$SSL_VERSION.tar.gz" \
+                -o openssl-source.tar.gz
+
+              tar -xzf openssl-source.tar.gz
+
+              cd "openssl-$SSL_VERSION"
+
+              ./config \
+                --prefix="$SSL_PREFIX" \
+                --openssldir="$SSL_PREFIX/ssl" \
+                --libdir=lib \
+                shared \
+                no-tests
+
+              make -j"$(nproc)"
+              make install_sw
+
+              export LD_LIBRARY_PATH="$SSL_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+
+              "$SSL_PREFIX/bin/openssl" version
+
+              test -f "$SSL_PREFIX/include/openssl/ssl.h"
+              test -f "$SSL_PREFIX/lib/libssl.so.3"
+              test -f "$SSL_PREFIX/lib/libcrypto.so.3"
+
+              echo "===== OpenSSL Build OK ====="
+
               echo "===== Build Shared Python 3.10 ====="
 
               PY_VERSION=3.10.22
@@ -61,13 +96,16 @@ jobs:
                 --prefix="$PY_PREFIX" \
                 --enable-shared \
                 --with-ensurepip=install \
-                LDFLAGS="-Wl,-rpath,$PY_PREFIX/lib"
+                --with-openssl="$SSL_PREFIX" \
+                --with-openssl-rpath=auto \
+                CPPFLAGS="-I$SSL_PREFIX/include" \
+                LDFLAGS="-L$SSL_PREFIX/lib -Wl,-rpath,$PY_PREFIX/lib"
 
               make -j"$(nproc)"
               make install
 
               export PATH="$PY_PREFIX/bin:$PATH"
-              export LD_LIBRARY_PATH="$PY_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+              export LD_LIBRARY_PATH="$PY_PREFIX/lib:$SSL_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 
               echo "===== Shared Python Check ====="
 
@@ -79,7 +117,7 @@ jobs:
 
               python3.10 -c "import sysconfig; assert sysconfig.get_config_var(\"Py_ENABLE_SHARED\")==1; print(\"Python shared library OK\")"
 
-              python3.10 -c "import ssl, ctypes, zlib, bz2, lzma; print(\"Python standard libraries OK\")"
+              python3.10 -c "import ssl, _ssl, hashlib, _hashlib, ctypes, zlib, bz2, lzma, sqlite3, socket, select; print(ssl.OPENSSL_VERSION); print(\"Python standard libraries OK\")"
 
               cd /ws
 
@@ -101,9 +139,13 @@ jobs:
 
               python3.10 -m py_compile main.py
 
-              python3.10 -c "import numpy; print(numpy.__version__)"
+              python3.10 -c "import numpy; print(\"numpy =\",numpy.__version__)"
 
-              python3.10 -c "import scipy; print(scipy.__version__)"
+              python3.10 -c "import scipy; print(\"scipy =\",scipy.__version__)"
+
+              python3.10 -c "import fastapi, uvicorn, pydantic, pydantic_core; print(\"API dependencies OK\")"
+
+              python3.10 -c "import numpy as np; from scipy.sparse import coo_matrix; a=np.array([[1.0,2.0],[3.0,4.0]]); assert np.allclose(a@a,[[7,10],[15,22]]); assert coo_matrix(a).nnz==4; print(\"NumPy and SciPy sparse check OK\")"
 
               python3.10 -c "from scipy.optimize import milp, Bounds; r=milp(c=[-1.0],integrality=[1],bounds=Bounds([0.0],[5.0])); assert r.success and abs(r.x[0]-5)<1e-6; print(\"MILP solve OK:\",r.x)"
 
@@ -147,6 +189,18 @@ jobs:
 
                 cp -L "$LIBSTDCPP" \
                   "$APP/_internal/libstdc++.so.6"
+              fi
+
+              echo "===== OpenSSL Runtime Check ====="
+
+              if [ ! -f "$APP/_internal/libssl.so.3" ]; then
+                cp -L "$SSL_PREFIX/lib/libssl.so.3" \
+                  "$APP/_internal/libssl.so.3"
+              fi
+
+              if [ ! -f "$APP/_internal/libcrypto.so.3" ]; then
+                cp -L "$SSL_PREFIX/lib/libcrypto.so.3" \
+                  "$APP/_internal/libcrypto.so.3"
               fi
 
               echo "===== Binary Architecture ====="
@@ -199,6 +253,7 @@ jobs:
             centos:centos7.9.2009 \
             /bin/bash -c '
               set -e
+              set -o pipefail
 
               echo "===== Target Environment ====="
 
@@ -208,6 +263,12 @@ jobs:
 
               test "$(uname -m)" = "x86_64"
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+
+              echo "===== Target C++ Runtime ====="
+
+              if [ -f /lib64/libstdc++.so.6 ]; then
+                ls -l /lib64/libstdc++.so.6
+              fi
 
               echo "===== Extract Final Package ====="
 
@@ -242,6 +303,7 @@ jobs:
 
               for i in $(seq 1 60); do
                 if curl -fsS \
+                  --max-time 3 \
                   http://127.0.0.1:2376/health \
                   > /tmp/health.json; then
 
@@ -261,23 +323,34 @@ jobs:
 
               cat /tmp/health.json
 
+              echo "===== Health Test PASS ====="
+
               echo "===== Test Optimization Endpoint ====="
 
               test -f /ws/payload_test_1027.json
 
-              curl -fsS \
-                --max-time 600 \
-                -X POST \
-                http://127.0.0.1:2376/api/v1/optimize \
-                -H "Content-Type: application/json" \
-                --data-binary @/ws/payload_test_1027.json \
-                > /tmp/result.json
+              for n in 1 2 3; do
 
-              cat /tmp/result.json
+                echo "===== Optimization Test $n ====="
 
-              echo "===== Validate Optimization Result ====="
+                HTTP_STATUS=$(curl -sS \
+                  --max-time 600 \
+                  -o /tmp/result.json \
+                  -w "%{http_code}" \
+                  -X POST \
+                  http://127.0.0.1:2376/api/v1/optimize \
+                  -H "Content-Type: application/json" \
+                  --data-binary @/ws/payload_test_1027.json)
 
-              python -c "import json; r=json.load(open(\"/tmp/result.json\")); assert r.get(\"code\")==0, r; assert r[\"data\"][\"total_SC_used\"]>0; assert len(r[\"data\"][\"SC_list\"])==r[\"data\"][\"total_SC_used\"]; print(\"Optimization test PASS\")"
+                echo "HTTP status: $HTTP_STATUS"
+
+                cat /tmp/result.json
+
+                test "$HTTP_STATUS" = "200"
+
+                python -c "import json; r=json.load(open(\"/tmp/result.json\")); assert r.get(\"code\")==0, r; assert r[\"data\"][\"total_SC_used\"]>0; assert len(r[\"data\"][\"SC_list\"])==r[\"data\"][\"total_SC_used\"]; print(\"Optimization test PASS\")"
+
+              done
 
               echo "===== Offline CentOS 7 Test PASS ====="
             '
