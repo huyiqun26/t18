@@ -42,6 +42,21 @@ jobs:
               test "$(uname -m)" = "x86_64"
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
 
+              echo "===== Prepare Build Dependencies ====="
+
+              yum -y \
+                --disablerepo="*" \
+                --repofrompath=c7base,https://vault.centos.org/7.9.2009/os/x86_64/ \
+                --enablerepo=c7base \
+                install perl-core perl-IPC-Cmd
+
+              perl -MIPC::Cmd -e "print qq(Perl IPC::Cmd OK\n)"
+              perl -MFindBin -e "print qq(Perl FindBin OK\n)"
+              perl -MFile::Compare -e "print qq(Perl File::Compare OK\n)"
+              perl -MFile::Copy -e "print qq(Perl File::Copy OK\n)"
+
+              echo "===== Build Dependencies OK ====="
+
               echo "===== Build OpenSSL ====="
 
               SSL_VERSION=3.0.18
@@ -189,6 +204,15 @@ jobs:
 
                 cp -L "$LIBSTDCPP" \
                   "$APP/_internal/libstdc++.so.6"
+              fi
+
+              if [ ! -f "$APP/_internal/libgcc_s.so.1" ]; then
+                LIBGCC=$(gcc -print-file-name=libgcc_s.so.1)
+
+                test -f "$LIBGCC"
+
+                cp -L "$LIBGCC" \
+                  "$APP/_internal/libgcc_s.so.1"
               fi
 
               echo "===== OpenSSL Runtime Check ====="
