@@ -343,6 +343,24 @@ jobs:
               "$APP/_internal/libcrypto.so.3"
           fi
 
+          echo "===== Libcrypt Runtime Check ====="
+
+          LIBCRYPT=$(ldd "$PY_PREFIX/lib/libpython3.10.so.1.0" \
+            | awk '$1 == "libcrypt.so.2" && $2 == "=>" {print $3}')
+
+          test -n "$LIBCRYPT"
+          test -f "$LIBCRYPT"
+
+          cp -L "$LIBCRYPT" \
+            "$APP/_internal/libcrypt.so.2"
+
+          test -f "$APP/_internal/libcrypt.so.2"
+
+          echo "Bundled libcrypt.so.2:"
+          ls -lh "$APP/_internal/libcrypt.so.2"
+
+          echo "===== Libcrypt Runtime Check PASS ====="
+
           echo "===== Binary Architecture ====="
 
           readelf -h "$APP/railway_app_x86_64" \
@@ -417,6 +435,7 @@ jobs:
                           )
 
           print("ELF files checked:", elf_count)
+
           print(
               "Maximum GLIBC symbol: GLIBC_"
               + ".".join(map(str, maximum))
@@ -521,6 +540,62 @@ jobs:
           if grep -q "not found" /tmp/ldd-python.txt; then
             exit 1
           fi
+
+          echo "===== Check All Bundled Shared Libraries ====="
+
+          python - <<'PYTHON'
+          import os
+          import subprocess
+          import sys
+
+          root = os.getcwd()
+          internal = os.path.join(root, "_internal")
+
+          env = os.environ.copy()
+          env["LD_LIBRARY_PATH"] = internal
+          env["LC_ALL"] = "C"
+
+          failures = []
+          checked = 0
+
+          for directory, dirs, files in os.walk(internal):
+              for name in files:
+                  if ".so" not in name:
+                      continue
+
+                  path = os.path.join(directory, name)
+
+                  if os.path.islink(path):
+                      continue
+
+                  with open(path, "rb") as f:
+                      if f.read(4) != b"\x7fELF":
+                          continue
+
+                  checked += 1
+
+                  p = subprocess.Popen(
+                      ["ldd", path],
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      env=env
+                  )
+
+                  output = p.communicate()[0]
+
+                  if "not found" in output or p.returncode != 0:
+                      failures.append((path, output))
+
+          print("Shared libraries checked:", checked)
+
+          if failures:
+              for path, output in failures:
+                  print("FAILED:", path)
+                  print(output)
+              sys.exit(1)
+
+          print("All bundled shared libraries check PASS")
+          PYTHON
 
           echo "===== Start Packaged Application ====="
 
