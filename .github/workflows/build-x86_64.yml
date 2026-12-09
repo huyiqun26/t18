@@ -44,11 +44,19 @@ jobs:
 
               echo "===== Prepare Build Dependencies ====="
 
-              yum -y \
-                --disablerepo="*" \
-                --repofrompath=c7base,https://vault.centos.org/7.9.2009/os/x86_64/ \
-                --enablerepo=c7base \
-                install perl-core perl-IPC-Cmd
+              printf "%s\n" \
+                "[c7base]" \
+                "name=CentOS 7 Vault Base" \
+                "baseurl=https://vault.centos.org/7.9.2009/os/x86_64/" \
+                "enabled=0" \
+                "gpgcheck=0" \
+                > /etc/yum.repos.d/ci-vault.repo
+
+              yum --disablerepo="*" \
+                  --enablerepo=c7base \
+                  install -y perl-core perl-IPC-Cmd
+
+              perl -MIPC::Cmd -e "print qq(Perl IPC::Cmd OK\n)"
 
               perl -MIPC::Cmd -e "print qq(Perl IPC::Cmd OK\n)"
               perl -MFindBin -e "print qq(Perl FindBin OK\n)"
