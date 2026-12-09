@@ -11,398 +11,639 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    env:
+      BUILD_IMAGE: quay.io/pypa/manylinux2014_x86_64@sha256:cc6823d5b35a317f75c55431a036eb74dbf8b1e2d1bcdc46da5a6d3033e61e9c
+      TEST_IMAGE: centos@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4
+
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Pull Build and Test Images
         run: |
-          docker pull --platform linux/amd64 \
-            quay.io/pypa/manylinux2014_x86_64
-
-          docker pull --platform linux/amd64 \
-            centos:centos7.9.2009
+          docker pull --platform linux/amd64 "$BUILD_IMAGE"
+          docker pull --platform linux/amd64 "$TEST_IMAGE"
 
       - name: Build x86_64 Package
         run: |
-          docker run --rm \
+          docker run --rm -i \
             --platform linux/amd64 \
             -v "${{ github.workspace }}:/ws" \
             -w /ws \
-            quay.io/pypa/manylinux2014_x86_64 \
-            /bin/bash -c '
-              set -e
-              set -o pipefail
+            "$BUILD_IMAGE" \
+            /bin/bash -s <<'BUILD_SCRIPT'
+
+          set -euo pipefail
+
+          echo "===== Build Environment ====="
+
+          uname -m
+          getconf GNU_LIBC_VERSION
+
+          test "$(uname -m)" = "x86_64"
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+
+          echo "===== Prepare Build Dependencies ====="
+
+          cat > /etc/yum.repos.d/ci-vault.repo <<'REPO'
+          [c7base]
+          name=CentOS 7 Vault Base
+          baseurl=https://vault.centos.org/7.9.2009/os/x86_64/
+          enabled=0
+          gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+
+          [c7updates]
+          name=CentOS 7 Vault Updates
+          baseurl=https://vault.centos.org/7.9.2009/updates/x86_64/
+          enabled=0
+          gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+
+          [c7extras]
+          name=CentOS 7 Vault Extras
+          baseurl=https://vault.centos.org/7.9.2009/extras/x86_64/
+          enabled=0
+          gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
+          REPO
+
+          yum --disablerepo="*" \
+              --enablerepo=c7base \
+              --enablerepo=c7updates \
+              --enablerepo=c7extras \
+              --exclude="*.i686" \
+              install -y \
+              perl-core \
+              perl-IPC-Cmd \
+              perl-Time-Piece \
+              perl-Data-Dumper \
+              perl-ExtUtils-MakeMaker \
+              perl-Test-Simple \
+              zlib-devel \
+              bzip2-devel \
+              xz-devel \
+              libffi-devel \
+              sqlite-devel \
+              readline-devel \
+              ncurses-devel \
+              gdbm-devel
+
+          echo "===== Perl Module Check ====="
+
+          perl -MIPC::Cmd \
+               -MTime::Piece \
+               -MData::Dumper \
+               -MFindBin \
+               -MFile::Compare \
+               -MFile::Copy \
+               -MFile::Path \
+               -MFile::Spec \
+               -MFile::Basename \
+               -MGetopt::Long \
+               -MList::Util \
+               -MPod::Usage \
+               -MTime::Local \
+               -MDigest::SHA \
+               -MExtUtils::MakeMaker \
+               -MTest::More \
+               -e 'print "Perl core modules OK\n"'
+
+          command -v gcc
+          command -v g++
+          command -v make
+          command -v perl
+          command -v curl
+          command -v tar
+          command -v readelf
+
+          echo "===== Build Dependencies OK ====="
+
+          echo "===== Build OpenSSL ====="
+
+          SSL_VERSION=3.0.18
+          SSL_PREFIX=/opt/openssl-custom
+
+          cd /tmp
+
+          curl -fL --retry 3 \
+            "https://github.com/openssl/openssl/releases/download/openssl-$SSL_VERSION/openssl-$SSL_VERSION.tar.gz" \
+            -o openssl-source.tar.gz
+
+          tar -xzf openssl-source.tar.gz
 
-              echo "===== Build Environment ====="
+          cd "openssl-$SSL_VERSION"
 
-              uname -m
-              getconf GNU_LIBC_VERSION
+          ./config \
+            --prefix="$SSL_PREFIX" \
+            --openssldir="$SSL_PREFIX/ssl" \
+            --libdir=lib \
+            shared \
+            no-tests
 
-              test "$(uname -m)" = "x86_64"
-              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+          make -j"$(nproc)"
+          make install_sw
 
-                          echo "===== Prepare Build Dependencies ====="
+          export LD_LIBRARY_PATH="$SSL_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-              printf "%s\n" \
-                "[c7base]" \
-                "name=CentOS 7 Vault Base" \
-                "baseurl=https://vault.centos.org/7.9.2009/os/x86_64/" \
-                "enabled=0" \
-                "gpgcheck=1" \
-                "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7" \
-                "" \
-                "[c7updates]" \
-                "name=CentOS 7 Vault Updates" \
-                "baseurl=https://vault.centos.org/7.9.2009/updates/x86_64/" \
-                "enabled=0" \
-                "gpgcheck=1" \
-                "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7" \
-                > /etc/yum.repos.d/ci-vault.repo
+          "$SSL_PREFIX/bin/openssl" version
 
-              yum --disablerepo="*" \
-                  --enablerepo=c7base \
-                  --enablerepo=c7updates \
-                  --exclude="*.i686" \
-                  install -y \
-                  perl-IPC-Cmd \
-                  perl-Data-Dumper \
-                  perl-ExtUtils-MakeMaker \
-                  perl-Test-Simple
+          test -f "$SSL_PREFIX/include/openssl/ssl.h"
+          test -f "$SSL_PREFIX/lib/libssl.so.3"
+          test -f "$SSL_PREFIX/lib/libcrypto.so.3"
 
-              perl -MIPC::Cmd -e "print qq(Perl IPC::Cmd OK\n)"
-              perl -MData::Dumper -e "print qq(Perl Data::Dumper OK\n)"
-              perl -MFindBin -e "print qq(Perl FindBin OK\n)"
-              perl -MFile::Compare -e "print qq(Perl File::Compare OK\n)"
-              perl -MFile::Copy -e "print qq(Perl File::Copy OK\n)"
+          echo "===== OpenSSL Build OK ====="
 
-              echo "===== Build Dependencies OK ====="
+          echo "===== Build Shared Python 3.10 ====="
 
-              echo "===== Build OpenSSL ====="
+          PY_VERSION=3.10.22
+          PY_PREFIX=/opt/python-shared
 
-              SSL_VERSION=3.0.18
-              SSL_PREFIX=/opt/openssl-custom
+          cd /tmp
 
-              cd /tmp
+          curl -fL --retry 3 \
+            "https://www.python.org/ftp/python/$PY_VERSION/Python-$PY_VERSION.tar.xz" \
+            -o python-source.tar.xz
 
-              curl -fL --retry 3 \
-                "https://github.com/openssl/openssl/releases/download/openssl-$SSL_VERSION/openssl-$SSL_VERSION.tar.gz" \
-                -o openssl-source.tar.gz
+          tar -xf python-source.tar.xz
 
-              tar -xzf openssl-source.tar.gz
+          cd "Python-$PY_VERSION"
 
-              cd "openssl-$SSL_VERSION"
+          ./configure \
+            --prefix="$PY_PREFIX" \
+            --enable-shared \
+            --with-ensurepip=install \
+            --with-openssl="$SSL_PREFIX" \
+            --with-openssl-rpath=auto \
+            CPPFLAGS="-I$SSL_PREFIX/include" \
+            LDFLAGS="-L$SSL_PREFIX/lib -Wl,-rpath,$PY_PREFIX/lib"
 
-              ./config \
-                --prefix="$SSL_PREFIX" \
-                --openssldir="$SSL_PREFIX/ssl" \
-                --libdir=lib \
-                shared \
-                no-tests
+          make -j"$(nproc)"
+          make install
 
-              make -j"$(nproc)"
-              make install_sw
+          export PATH="$PY_PREFIX/bin:$PATH"
+          export LD_LIBRARY_PATH="$PY_PREFIX/lib:$SSL_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-              export LD_LIBRARY_PATH="$SSL_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+          PY="$PY_PREFIX/bin/python3.10"
 
-              "$SSL_PREFIX/bin/openssl" version
+          echo "===== Shared Python Check ====="
 
-              test -f "$SSL_PREFIX/include/openssl/ssl.h"
-              test -f "$SSL_PREFIX/lib/libssl.so.3"
-              test -f "$SSL_PREFIX/lib/libcrypto.so.3"
+          "$PY" --version
 
-              echo "===== OpenSSL Build OK ====="
+          test -f "$PY_PREFIX/lib/libpython3.10.so.1.0"
 
-              echo "===== Build Shared Python 3.10 ====="
+          ls -lh "$PY_PREFIX/lib/libpython3.10.so.1.0"
 
-              PY_VERSION=3.10.22
-              PY_PREFIX=/opt/python-shared
+          "$PY" - <<'PYTHON'
+          import sysconfig
+          import ssl
+          import _ssl
+          import hashlib
+          import _hashlib
+          import ctypes
+          import zlib
+          import bz2
+          import lzma
+          import sqlite3
+          import socket
+          import select
+          import multiprocessing
+          import concurrent.futures
 
-              cd /tmp
+          assert sysconfig.get_config_var("Py_ENABLE_SHARED") == 1
 
-              curl -fL --retry 3 \
-                "https://www.python.org/ftp/python/$PY_VERSION/Python-$PY_VERSION.tar.xz" \
-                -o python-source.tar.xz
+          print("Python shared library OK")
+          print("OpenSSL:", ssl.OPENSSL_VERSION)
+          print("Python standard libraries OK")
+          PYTHON
 
-              tar -xf python-source.tar.xz
+          cd /ws
 
-              cd "Python-$PY_VERSION"
+          echo "===== Install Dependencies ====="
 
-              ./configure \
-                --prefix="$PY_PREFIX" \
-                --enable-shared \
-                --with-ensurepip=install \
-                --with-openssl="$SSL_PREFIX" \
-                --with-openssl-rpath=auto \
-                CPPFLAGS="-I$SSL_PREFIX/include" \
-                LDFLAGS="-L$SSL_PREFIX/lib -Wl,-rpath,$PY_PREFIX/lib"
+          "$PY" -m pip install --upgrade pip
 
-              make -j"$(nproc)"
-              make install
+          "$PY" -m pip install \
+            --only-binary=:all: \
+            -r requirements_linux.txt
 
-              export PATH="$PY_PREFIX/bin:$PATH"
-              export LD_LIBRARY_PATH="$PY_PREFIX/lib:$SSL_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+          "$PY" -m pip install \
+            --no-binary pyinstaller \
+            pyinstaller==6.22.3 \
+            pyinstaller-hooks-contrib==2026.11
 
-              echo "===== Shared Python Check ====="
+          "$PY" -m pip check
 
-              python3.10 --version
+          echo "===== Dependency Check ====="
 
-              test -f "$PY_PREFIX/lib/libpython3.10.so.1.0"
+          "$PY" -m py_compile main.py
 
-              ls -lh "$PY_PREFIX/lib/libpython3.10.so.1.0"
+          "$PY" - <<'PYTHON'
+          import fastapi
+          import uvicorn
+          import pydantic
+          import pydantic_core
+          import numpy as np
+          import scipy
 
-              python3.10 -c "import sysconfig; assert sysconfig.get_config_var(\"Py_ENABLE_SHARED\")==1; print(\"Python shared library OK\")"
+          from scipy.sparse import coo_matrix
+          from scipy.optimize import milp, Bounds
 
-              python3.10 -c "import ssl, _ssl, hashlib, _hashlib, ctypes, zlib, bz2, lzma, sqlite3, socket, select; print(ssl.OPENSSL_VERSION); print(\"Python standard libraries OK\")"
+          print("NumPy:", np.__version__)
+          print("SciPy:", scipy.__version__)
+          print("API dependencies OK")
 
-              cd /ws
+          a = np.array([[1.0, 2.0], [3.0, 4.0]])
 
-              echo "===== Install Dependencies ====="
+          assert np.allclose(
+              a @ a,
+              [[7, 10], [15, 22]]
+          )
 
-              python3.10 -m pip install --upgrade pip
+          assert coo_matrix(a).nnz == 4
 
-              python3.10 -m pip install \
-                -r requirements_linux.txt
+          print("NumPy and SciPy sparse check OK")
 
-              python3.10 -m pip install \
-                --no-binary pyinstaller \
-                pyinstaller==6.22.3 \
-                pyinstaller-hooks-contrib==2026.11
+          r = milp(
+              c=[-1.0],
+              integrality=[1],
+              bounds=Bounds([0.0], [5.0])
+          )
 
-              python3.10 -m pip check
+          assert r.success
+          assert abs(r.x[0] - 5) < 1e-6
 
-              echo "===== Dependency Check ====="
+          print("MILP solve OK:", r.x)
+          PYTHON
 
-              python3.10 -m py_compile main.py
+          "$PY" -m pip freeze
+          "$PY" -m PyInstaller --version
 
-              python3.10 -c "import numpy; print(\"numpy =\",numpy.__version__)"
+          echo "===== Source Version ====="
 
-              python3.10 -c "import scipy; print(\"scipy =\",scipy.__version__)"
+          grep -n BUILD_VERSION main.py
+          sha256sum main.py
 
-              python3.10 -c "import fastapi, uvicorn, pydantic, pydantic_core; print(\"API dependencies OK\")"
+          echo "===== Validate Test JSON ====="
 
-              python3.10 -c "import numpy as np; from scipy.sparse import coo_matrix; a=np.array([[1.0,2.0],[3.0,4.0]]); assert np.allclose(a@a,[[7,10],[15,22]]); assert coo_matrix(a).nnz==4; print(\"NumPy and SciPy sparse check OK\")"
+          "$PY" -m json.tool payload_test_1027.json > /dev/null
 
-              python3.10 -c "from scipy.optimize import milp, Bounds; r=milp(c=[-1.0],integrality=[1],bounds=Bounds([0.0],[5.0])); assert r.success and abs(r.x[0]-5)<1e-6; print(\"MILP solve OK:\",r.x)"
+          echo "===== PyInstaller Build ====="
 
-              python3.10 -m pip freeze
-              python3.10 -m PyInstaller --version
+          "$PY" -m PyInstaller \
+            --noconfirm \
+            --onedir \
+            --clean \
+            --collect-all scipy \
+            --collect-all uvicorn \
+            --collect-all fastapi \
+            --collect-all pydantic \
+            --hidden-import=uvicorn.logging \
+            --hidden-import=uvicorn.loops.auto \
+            --hidden-import=uvicorn.protocols.http.auto \
+            --hidden-import=uvicorn.lifespan.on \
+            --name railway_app_x86_64 \
+            main.py
 
-              echo "===== Source Version ====="
+          APP=/ws/dist/railway_app_x86_64
 
-              grep -n BUILD_VERSION main.py
-              sha256sum main.py
+          echo "===== Python Runtime Check ====="
 
-              echo "===== PyInstaller Build ====="
+          test -f "$APP/_internal/libpython3.10.so.1.0"
 
-              python3.10 -m PyInstaller \
-                --noconfirm \
-                --onedir \
-                --clean \
-                --collect-all scipy \
-                --collect-all uvicorn \
-                --collect-all fastapi \
-                --collect-all pydantic \
-                --hidden-import=uvicorn.logging \
-                --hidden-import=uvicorn.loops.auto \
-                --hidden-import=uvicorn.protocols.http.auto \
-                --hidden-import=uvicorn.lifespan.on \
-                --name railway_app_x86_64 \
-                main.py
+          echo "===== C++ Runtime Check ====="
 
-              APP=dist/railway_app_x86_64
+          if [ ! -f "$APP/_internal/libstdc++.so.6" ]; then
+            LIBSTDCPP=$(g++ -print-file-name=libstdc++.so.6)
 
-              echo "===== Python Runtime Check ====="
+            test -f "$LIBSTDCPP"
 
-              test -f "$APP/_internal/libpython3.10.so.1.0"
+            cp -L "$LIBSTDCPP" \
+              "$APP/_internal/libstdc++.so.6"
+          fi
 
-              echo "===== C++ Runtime Check ====="
+          if [ ! -f "$APP/_internal/libgcc_s.so.1" ]; then
+            LIBGCC=$(gcc -print-file-name=libgcc_s.so.1)
 
-              if [ ! -f "$APP/_internal/libstdc++.so.6" ]; then
-                LIBSTDCPP=$(g++ -print-file-name=libstdc++.so.6)
+            test -f "$LIBGCC"
 
-                test -f "$LIBSTDCPP"
+            cp -L "$LIBGCC" \
+              "$APP/_internal/libgcc_s.so.1"
+          fi
 
-                cp -L "$LIBSTDCPP" \
-                  "$APP/_internal/libstdc++.so.6"
-              fi
+          echo "===== OpenSSL Runtime Check ====="
 
-              if [ ! -f "$APP/_internal/libgcc_s.so.1" ]; then
-                LIBGCC=$(gcc -print-file-name=libgcc_s.so.1)
+          if [ ! -f "$APP/_internal/libssl.so.3" ]; then
+            cp -L "$SSL_PREFIX/lib/libssl.so.3" \
+              "$APP/_internal/libssl.so.3"
+          fi
 
-                test -f "$LIBGCC"
+          if [ ! -f "$APP/_internal/libcrypto.so.3" ]; then
+            cp -L "$SSL_PREFIX/lib/libcrypto.so.3" \
+              "$APP/_internal/libcrypto.so.3"
+          fi
 
-                cp -L "$LIBGCC" \
-                  "$APP/_internal/libgcc_s.so.1"
-              fi
+          echo "===== Binary Architecture ====="
 
-              echo "===== OpenSSL Runtime Check ====="
+          readelf -h "$APP/railway_app_x86_64" \
+            > /tmp/binary-header.txt
 
-              if [ ! -f "$APP/_internal/libssl.so.3" ]; then
-                cp -L "$SSL_PREFIX/lib/libssl.so.3" \
-                  "$APP/_internal/libssl.so.3"
-              fi
+          cat /tmp/binary-header.txt
 
-              if [ ! -f "$APP/_internal/libcrypto.so.3" ]; then
-                cp -L "$SSL_PREFIX/lib/libcrypto.so.3" \
-                  "$APP/_internal/libcrypto.so.3"
-              fi
+          grep -q "X86-64" /tmp/binary-header.txt
 
-              echo "===== Binary Architecture ====="
+          echo "===== GLIBC Compatibility ====="
 
-              readelf -h "$APP/railway_app_x86_64"
+          "$PY" - "$APP" <<'PYTHON'
+          import pathlib
+          import re
+          import subprocess
+          import sys
 
-              readelf -h "$APP/railway_app_x86_64" \
-                | grep -q "X86-64"
+          root = pathlib.Path(sys.argv[1])
+          maximum = (0, 0)
+          elf_count = 0
+          failures = []
 
-              echo "===== GLIBC Compatibility ====="
+          for p in root.rglob("*"):
+              if not p.is_file() or p.is_symlink():
+                  continue
 
-              find "$APP" -type f \
-                -exec readelf --version-info {} \; 2>/dev/null \
-                | grep -oE "GLIBC_[0-9]+(\.[0-9]+)+" \
-                | sort -Vu > /tmp/glibc_versions.txt
+              with p.open("rb") as f:
+                  if f.read(4) != b"\x7fELF":
+                      continue
 
-              cat /tmp/glibc_versions.txt
+              elf_count += 1
 
-              MAX_GLIBC=$(tail -n 1 /tmp/glibc_versions.txt)
+              header = subprocess.check_output(
+                  ["readelf", "-h", str(p)],
+                  text=True
+              )
 
-              test -n "$MAX_GLIBC"
+              if "X86-64" not in header:
+                  failures.append(
+                      f"Unexpected architecture: {p}"
+                  )
 
-              echo "Maximum GLIBC symbol: $MAX_GLIBC"
+              output = subprocess.check_output(
+                  ["readelf", "--version-info", str(p)],
+                  text=True
+              )
 
-              test "$(printf "%s\n" "$MAX_GLIBC" GLIBC_2.17 | sort -V | tail -n 1)" = "GLIBC_2.17"
+              needs = False
 
-              echo "===== Build Output ====="
+              for line in output.splitlines():
+                  if line.startswith("Version needs section"):
+                      needs = True
+                  elif line.startswith("Version "):
+                      needs = False
 
-              chmod -R 755 "$APP"
+                  if not needs:
+                      continue
 
-              ls -lah "$APP"
-              du -sh "$APP"
+                  for match in re.findall(
+                      r"Name:\s+GLIBC_([0-9]+(?:\.[0-9]+)+)",
+                      line
+                  ):
+                      version = tuple(
+                          int(x) for x in match.split(".")
+                      )
 
-              echo "===== Create Final Package ====="
+                      maximum = max(maximum, version)
 
-              tar -czf dist/railway_app_x86_64.tar.gz \
-                -C dist railway_app_x86_64
+                      if version > (2, 17):
+                          failures.append(
+                              f"{p}: GLIBC_{match}"
+                          )
 
-              chmod 644 dist/railway_app_x86_64.tar.gz
+          print("ELF files checked:", elf_count)
+          print(
+              "Maximum GLIBC symbol: GLIBC_"
+              + ".".join(map(str, maximum))
+          )
 
-              sha256sum dist/railway_app_x86_64.tar.gz
-            '
+          assert elf_count > 0
+
+          if failures:
+              for failure in failures:
+                  print(failure)
+              sys.exit(1)
+
+          print("GLIBC compatibility check PASS")
+          PYTHON
+
+          echo "===== Build Output ====="
+
+          chmod -R a+rX "$APP"
+          chmod +x "$APP/railway_app_x86_64"
+
+          ls -lah "$APP"
+          du -sh "$APP"
+
+          echo "===== Create Final Package ====="
+
+          tar -czf /ws/dist/railway_app_x86_64.tar.gz \
+            -C /ws/dist railway_app_x86_64
+
+          chmod 644 /ws/dist/railway_app_x86_64.tar.gz
+
+          cd /ws/dist
+
+          sha256sum railway_app_x86_64.tar.gz \
+            > railway_app_x86_64.tar.gz.sha256
+
+          cat railway_app_x86_64.tar.gz.sha256
+
+          BUILD_SCRIPT
 
       - name: Test Final Package in Offline CentOS 7
         run: |
-          docker run --rm \
+          docker run --rm -i \
             --platform linux/amd64 \
             --network none \
             -v "${{ github.workspace }}:/ws:ro" \
-            centos:centos7.9.2009 \
-            /bin/bash -c '
-              set -e
-              set -o pipefail
+            "$TEST_IMAGE" \
+            /bin/bash -s <<'TEST_SCRIPT'
 
-              echo "===== Target Environment ====="
+          set -euo pipefail
 
-              cat /etc/os-release
-              uname -m
-              getconf GNU_LIBC_VERSION
+          echo "===== Target Environment ====="
 
-              test "$(uname -m)" = "x86_64"
-              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+          cat /etc/os-release
+          uname -m
+          uname -r
+          getconf GNU_LIBC_VERSION
 
-              echo "===== Target C++ Runtime ====="
+          test "$(uname -m)" = "x86_64"
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
 
-              if [ -f /lib64/libstdc++.so.6 ]; then
-                ls -l /lib64/libstdc++.so.6
-              fi
+          command -v python
+          command -v ldd
+          command -v tar
 
-              echo "===== Extract Final Package ====="
+          echo "===== Verify Package Checksum ====="
 
-              mkdir -p /tmp/railway_test
+          cd /ws/dist
 
-              tar -xzf /ws/dist/railway_app_x86_64.tar.gz \
-                -C /tmp/railway_test
+          sha256sum -c railway_app_x86_64.tar.gz.sha256
 
-              cd /tmp/railway_test/railway_app_x86_64
+          echo "===== Extract Final Package ====="
 
-              echo "===== Start Packaged Application ====="
+          mkdir -p /tmp/railway_test
 
-              ./railway_app_x86_64 &
+          tar -xzf /ws/dist/railway_app_x86_64.tar.gz \
+            -C /tmp/railway_test
 
-              APP_PID=$!
+          cd /tmp/railway_test/railway_app_x86_64
 
-              cleanup() {
-                kill "$APP_PID" 2>/dev/null || true
-                wait "$APP_PID" 2>/dev/null || true
+          APP_DIR="$PWD"
 
-                if [ -f railway_service.log ]; then
-                  echo "===== Application Log ====="
-                  tail -n 100 railway_service.log
-                fi
-              }
+          echo "===== Runtime Library Check ====="
 
-              trap cleanup EXIT
+          env LD_LIBRARY_PATH="$APP_DIR/_internal" \
+            ldd ./railway_app_x86_64 \
+            > /tmp/ldd-main.txt
 
-              echo "===== Wait for Health Endpoint ====="
+          cat /tmp/ldd-main.txt
 
-              READY=0
+          if grep -q "not found" /tmp/ldd-main.txt; then
+            exit 1
+          fi
 
-              for i in $(seq 1 60); do
-                if curl -fsS \
-                  --max-time 3 \
-                  http://127.0.0.1:2376/health \
-                  > /tmp/health.json; then
+          echo "===== Check Bundled Python Runtime ====="
 
-                  READY=1
-                  break
-                fi
+          env LD_LIBRARY_PATH="$APP_DIR/_internal" \
+            ldd ./_internal/libpython3.10.so.1.0 \
+            > /tmp/ldd-python.txt
 
-                if ! kill -0 "$APP_PID" 2>/dev/null; then
-                  echo "Application exited unexpectedly"
-                  exit 1
-                fi
+          cat /tmp/ldd-python.txt
 
-                sleep 1
-              done
+          if grep -q "not found" /tmp/ldd-python.txt; then
+            exit 1
+          fi
 
-              test "$READY" = "1"
+          echo "===== Start Packaged Application ====="
 
-              cat /tmp/health.json
+          ./railway_app_x86_64 \
+            > /tmp/application-console.log 2>&1 &
 
-              echo "===== Health Test PASS ====="
+          APP_PID=$!
 
-              echo "===== Test Optimization Endpoint ====="
+          cleanup() {
+            kill "$APP_PID" 2>/dev/null || true
+            wait "$APP_PID" 2>/dev/null || true
 
-              test -f /ws/payload_test_1027.json
+            echo "===== Application Console ====="
+            tail -n 100 /tmp/application-console.log || true
 
-              for n in 1 2 3; do
+            if [ -f railway_service.log ]; then
+              echo "===== Application Log ====="
+              tail -n 100 railway_service.log || true
+            fi
+          }
 
-                echo "===== Optimization Test $n ====="
+          trap cleanup EXIT
 
-                HTTP_STATUS=$(curl -sS \
-                  --max-time 600 \
-                  -o /tmp/result.json \
-                  -w "%{http_code}" \
-                  -X POST \
-                  http://127.0.0.1:2376/api/v1/optimize \
-                  -H "Content-Type: application/json" \
-                  --data-binary @/ws/payload_test_1027.json)
+          echo "===== Wait for Health Endpoint ====="
 
-                echo "HTTP status: $HTTP_STATUS"
+          python - <<'PYTHON'
+          import json
+          import time
+          import sys
+          import urllib2
 
-                cat /tmp/result.json
+          url = "http://127.0.0.1:2376/health"
 
-                test "$HTTP_STATUS" = "200"
+          for i in range(60):
+              try:
+                  response = urllib2.urlopen(url, timeout=3)
+                  body = response.read()
+                  assert response.getcode() == 200
+                  json.loads(body)
 
-                python -c "import json; r=json.load(open(\"/tmp/result.json\")); assert r.get(\"code\")==0, r; assert r[\"data\"][\"total_SC_used\"]>0; assert len(r[\"data\"][\"SC_list\"])==r[\"data\"][\"total_SC_used\"]; print(\"Optimization test PASS\")"
+                  print(body)
+                  print("Health Test PASS")
+                  sys.exit(0)
 
-              done
+              except Exception as e:
+                  print("Waiting for service:", str(e))
+                  time.sleep(1)
 
-              echo "===== Offline CentOS 7 Test PASS ====="
-            '
+          sys.exit("Health test failed")
+          PYTHON
+
+          echo "===== Test Optimization Endpoint ====="
+
+          test -f /ws/payload_test_1027.json
+
+          python - <<'PYTHON'
+          import json
+          import urllib2
+
+          url = "http://127.0.0.1:2376/api/v1/optimize"
+
+          with open("/ws/payload_test_1027.json", "rb") as f:
+              payload = json.load(f)
+
+          for i in range(1, 4):
+              print("===== Optimization Test %d =====" % i)
+
+              payload["taskID"] = "TEST_X86_64_%03d" % i
+
+              body = json.dumps(payload)
+
+              req = urllib2.Request(
+                  url,
+                  data=body,
+                  headers={
+                      "Content-Type": "application/json"
+                  }
+              )
+
+              try:
+                  response = urllib2.urlopen(
+                      req,
+                      timeout=600
+                  )
+
+                  status = response.getcode()
+                  result_body = response.read()
+
+              except urllib2.HTTPError as e:
+                  print("HTTP status:", e.code)
+                  print(e.read())
+                  raise
+
+              print("HTTP status:", status)
+              print(result_body)
+
+              assert status == 200
+
+              r = json.loads(result_body)
+
+              assert r.get("code") == 0, r
+
+              data = r["data"]
+
+              assert data["total_SC_used"] > 0
+
+              assert len(data["SC_list"]) == \
+                  data["total_SC_used"]
+
+              print("Optimization test PASS")
+          PYTHON
+
+          kill -0 "$APP_PID"
+
+          echo "===== Offline CentOS 7 Test PASS ====="
+
+          TEST_SCRIPT
 
       - name: Upload Finished x86_64 Package
         uses: actions/upload-artifact@v4
         with:
           name: railway-x86_64-binary
-          path: dist/railway_app_x86_64.tar.gz
+          path: |
+            dist/railway_app_x86_64.tar.gz
+            dist/railway_app_x86_64.tar.gz.sha256
           if-no-files-found: error
