@@ -1,0 +1,65 @@
+{
+  "taskID": "TEST_X86_64_001",
+  "systemSettings": {
+    "SC_Constraint": {
+      "maxWeightLimit": 60000,
+      "maxLengthLimit": 65.0
+    },
+    "Person_Weight": {
+      "weight_per_person": 75.0
+    },
+    "Box_Specs": {
+      "tlZzsbVOList": [
+        {
+          "id": "P001",
+          "sbmc": "软卧",
+          "sbhc": 2.27,
+          "sbzl": 5000,
+          "sbryrl": 36,
+          "sbzz": 60000,
+          "sbrl": 120
+        },
+        {
+          "id": "P002",
+          "sbmc": "硬卧",
+          "sbhc": 2.27,
+          "sbzl": 5000,
+          "sbryrl": 66,
+          "sbzz": 60000,
+          "sbrl": 120
+        },
+        {
+          "id": "P003",
+          "sbmc": "硬座",
+          "sbhc": 2.27,
+          "sbzl": 5000,
+          "sbryrl": 118,
+          "sbzz": 60000,
+          "sbrl": 120
+        }
+      ]
+    }
+  },
+  "data": [
+    {
+      "organizationID": "TEST_001",
+      "organizationName": "测试单位一",
+      "personCount": 150,
+      "leiXing": "j",
+      "yingjiName": "A",
+      "Unitclass": "2",
+      "componentList": [],
+      "goodsList": []
+    },
+    {
+      "organizationID": "TEST_002",
+      "organizationName": "测试单位二",
+      "personCount": 100,
+      "leiXing": "j",
+      "yingjiName": "B",
+      "Unitclass": "2",
+      "componentList": [],
+      "goodsList": []
+    }
+  ]
+}
