@@ -1,8 +1,7 @@
 name: Build Linux ARM64 Final (Docker Native)
 
 on:
-  push:
-    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
