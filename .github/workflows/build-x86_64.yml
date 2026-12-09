@@ -42,23 +42,36 @@ jobs:
               test "$(uname -m)" = "x86_64"
               test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
 
-              echo "===== Prepare Build Dependencies ====="
+                          echo "===== Prepare Build Dependencies ====="
 
               printf "%s\n" \
                 "[c7base]" \
                 "name=CentOS 7 Vault Base" \
                 "baseurl=https://vault.centos.org/7.9.2009/os/x86_64/" \
                 "enabled=0" \
-                "gpgcheck=0" \
+                "gpgcheck=1" \
+                "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7" \
+                "" \
+                "[c7updates]" \
+                "name=CentOS 7 Vault Updates" \
+                "baseurl=https://vault.centos.org/7.9.2009/updates/x86_64/" \
+                "enabled=0" \
+                "gpgcheck=1" \
+                "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7" \
                 > /etc/yum.repos.d/ci-vault.repo
 
               yum --disablerepo="*" \
                   --enablerepo=c7base \
-                  install -y perl-core perl-IPC-Cmd
+                  --enablerepo=c7updates \
+                  --exclude="*.i686" \
+                  install -y \
+                  perl-IPC-Cmd \
+                  perl-Data-Dumper \
+                  perl-ExtUtils-MakeMaker \
+                  perl-Test-Simple
 
               perl -MIPC::Cmd -e "print qq(Perl IPC::Cmd OK\n)"
-
-              perl -MIPC::Cmd -e "print qq(Perl IPC::Cmd OK\n)"
+              perl -MData::Dumper -e "print qq(Perl Data::Dumper OK\n)"
               perl -MFindBin -e "print qq(Perl FindBin OK\n)"
               perl -MFile::Compare -e "print qq(Perl File::Compare OK\n)"
               perl -MFile::Copy -e "print qq(Perl File::Copy OK\n)"
