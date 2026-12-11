@@ -1144,6 +1144,285 @@ def resolve_task_id(raw_data):
     return 'AUTO_' + hashlib.sha256(normalized.encode('utf-8')).hexdigest()
 
 
+def _pack_with_existing_person_boxes(person_boxes, non_person_boxes, max_weight, max_length, probe_budget):
+    if not person_boxes:
+        return None
+    work = 2 * len(person_boxes) * len(non_person_boxes)
+    if work > probe_budget['work']:
+        return None
+    probe_budget['work'] -= work
+    base_weights = [box.weight for box in person_boxes]
+    base_lengths = [box.length_unit for box in person_boxes]
+    if any(w > max_weight + 1e-6 or l > max_length + 1e-6
+           for w, l in zip(base_weights, base_lengths)):
+        return None
+    ordered = sorted(
+        non_person_boxes,
+        key=lambda box: (dominant_ratio(box.weight, box.length_unit, max_weight, max_length),
+                         box.length_unit, box.weight),
+        reverse=True,
+    )
+    # 每列先保留一辆现有人员车，再检验装备物资能否全部落位。
+    for balanced in (True, False):
+        weights = list(base_weights)
+        lengths = list(base_lengths)
+        groups = [[box] for box in person_boxes]
+        for box in ordered:
+            candidates = [
+                k for k in range(len(person_boxes))
+                if weights[k] + box.weight <= max_weight + 1e-6
+                and lengths[k] + box.length_unit <= max_length + 1e-6
+            ]
+            if not candidates:
+                break
+            chosen = min(
+                candidates,
+                key=lambda k: (1 if balanced else -1) * dominant_ratio(
+                    weights[k] + box.weight, lengths[k] + box.length_unit, max_weight, max_length
+                ),
+            )
+            weights[chosen] += box.weight
+            lengths[chosen] += box.length_unit
+            groups[chosen].append(box)
+        else:
+            return groups
+
+    return None
+
+
+def _compact_person_boxes(sc_boxes, person_weight, clone_person_box):
+    groups = defaultdict(list)
+    for position, (original_index, box) in enumerate(sc_boxes):
+        if get_public_box_type(box.box_type) != 'Person' or len(box.owners) != 1:
+            continue
+        count = sum(safe_int(item.get('count'), 0) for item in box.contents
+                    if item.get('type') == 'person')
+        key = (
+            next(iter(box.owners)), str(box.box_type), str(getattr(box, 'zzsbid', '')),
+            str(getattr(box, 'zhuang_zai', '')),
+            round(float(box.length_unit), 9),
+            round(max(0.0, float(box.weight) - count * float(person_weight)), 6),
+            int(box.max_capacity), str(box.capacity_type),
+        )
+        groups[key].append((position, original_index, box, count))
+
+    replacements = {}
+    removed = set()
+    for entries in groups.values():
+        capacity = int(entries[0][2].max_capacity)
+        total = sum(entry[3] for entry in entries)
+        if capacity <= 0 or total <= 0:
+            continue
+        needed = (total + capacity - 1) // capacity
+        if needed >= len(entries):
+            continue
+        if str(getattr(entries[0][2], 'zhuang_zai', '')).strip() == '硬座':
+            base, extra = divmod(total, needed)
+            counts = [base + (1 if i < extra else 0) for i in range(needed)]
+        else:
+            # 卧铺归并后仍按顺序装满，不跨乘坐类别转移人员。
+            counts = [min(capacity, total - i * capacity) for i in range(needed)]
+        replacements[entries[0][0]] = [
+            (entries[i][1], clone_person_box(entries[i][2], counts[i]))
+            for i in range(needed)
+        ]
+        removed.update(entry[0] for entry in entries)
+    if not removed:
+        return sc_boxes
+    result = []
+    for position, original in enumerate(sc_boxes):
+        result.extend(replacements.get(position, []))
+        if position not in removed:
+            result.append(original)
+    return result
+
+
+def _compact_redundant_person_boxes(sc_groups, person_weight, max_weight, max_length,
+                                    company_yingji_name, clone_person_box):
+    def feasible(boxes):
+        weight = length = 0.0
+        person_owners, material_owners, names = set(), set(), set()
+        for _, box in boxes:
+            weight += box.weight
+            length += box.length_unit
+            if get_public_box_type(box.box_type) == 'Person':
+                person_owners.update(box.owners)
+            else:
+                material_owners.update(box.owners)
+            names.update(effective_yingji_names_for_owners(box.owners, company_yingji_name))
+        return (weight <= max_weight + 1e-6 and length <= max_length + 1e-6
+                and len(names) <= 2 and material_owners <= person_owners)
+
+    result = []
+    for boxes in sc_groups:
+        compacted = _compact_person_boxes(boxes, person_weight, clone_person_box)
+        result.append(compacted if compacted is boxes or feasible(compacted) else boxes)
+
+    groups = defaultdict(list)
+    owner_trains = defaultdict(set)
+    weights, lengths = [], []
+    for sc_index, boxes in enumerate(result):
+        weight = length = 0.0
+        for original_index, box in boxes:
+            weight += box.weight
+            length += box.length_unit
+            if get_public_box_type(box.box_type) != 'Person':
+                continue
+            for owner in box.owners:
+                owner_trains[owner].add(sc_index)
+            if len(box.owners) != 1:
+                continue
+            count = sum(safe_int(item.get('count'), 0) for item in box.contents
+                        if item.get('type') == 'person')
+            key = (next(iter(box.owners)), str(box.box_type), str(getattr(box, 'zzsbid', '')),
+                   str(getattr(box, 'zhuang_zai', '')), round(float(box.length_unit), 9),
+                   round(max(0.0, float(box.weight) - count * float(person_weight)), 6),
+                   int(box.max_capacity), str(box.capacity_type))
+            groups[key].append((sc_index, original_index, box, count))
+        weights.append(weight)
+        lengths.append(length)
+
+    ordered_groups = [entries for key, entries in groups.items() if key[3] == '硬座']
+    ordered_groups.extend(entries for key, entries in groups.items() if key[3] != '硬座')
+    budget = {'work': 200000, 'attempts': 256}
+    deadline = time.monotonic() + 0.1
+
+    def spend(work):
+        if time.monotonic() >= deadline or work > budget['work']:
+            return False
+        budget['work'] -= work
+        return True
+
+    # 跨列撤车只调整受影响列车，候选未通过校验时保留原方案。
+    def try_remove(donor, entries):
+        if budget['attempts'] <= 0 or not spend(len(entries)):
+            return None
+        budget['attempts'] -= 1
+        source, original_index, box, people = donor
+        owner = next(iter(box.owners))
+        capacity = int(box.max_capacity)
+        if sum(capacity - entry[3] for entry in entries if entry[1] != original_index) < people:
+            return None
+        changes, changed_weights, changed_lengths = {}, {}, {}
+        updated_people = {}
+
+        def working(sc_index):
+            if sc_index not in changes:
+                if not spend(len(result[sc_index])):
+                    return None
+                changes[sc_index] = list(result[sc_index])
+                changed_weights[sc_index] = weights[sc_index]
+                changed_lengths[sc_index] = lengths[sc_index]
+            return changes[sc_index]
+
+        source_boxes = working(source)
+        if source_boxes is None:
+            return None
+        source_boxes[:] = [item for item in source_boxes if item[0] != original_index]
+        changed_weights[source] -= box.weight
+        changed_lengths[source] -= box.length_unit
+        receivers = [entry for entry in entries if entry[1] != original_index and entry[3] < capacity]
+        receivers.sort(key=lambda entry: (entry[0] != source, entry[3], -max_weight + weights[entry[0]]))
+        for sc_index, receiver_index, receiver, count in receivers[:32]:
+            boxes = working(sc_index)
+            if boxes is None:
+                return None
+            space = capacity - count
+            if float(person_weight) > 0:
+                space = min(space, int(math.floor(
+                    (max_weight - changed_weights[sc_index] + 1e-6) / float(person_weight)
+                )))
+            take = min(people, max(0, space))
+            if take <= 0:
+                continue
+            if not spend(len(boxes)):
+                return None
+            replacement = clone_person_box(receiver, count + take)
+            for position, (index0, _) in enumerate(boxes):
+                if index0 == receiver_index:
+                    boxes[position] = (receiver_index, replacement)
+                    break
+            changed_weights[sc_index] += replacement.weight - receiver.weight
+            changed_lengths[sc_index] += replacement.length_unit - receiver.length_unit
+            updated_people[receiver_index] = (sc_index, receiver_index, replacement, count + take)
+            people -= take
+            if people <= 0:
+                break
+        if people > 0:
+            return None
+
+        if not any(get_public_box_type(item.box_type) == 'Person' and owner in item.owners
+                   for _, item in source_boxes):
+            orphaned = [(index0, item) for index0, item in source_boxes if owner in item.owners]
+            if any(item.owners != {owner} for _, item in orphaned):
+                return None
+            destinations = [index0 for index0 in owner_trains[owner] if index0 != source]
+            if not spend(len(destinations) + len(orphaned)):
+                return None
+            destinations.sort(key=lambda index0: max_length - changed_lengths.get(index0, lengths[index0]),
+                              reverse=True)
+            destinations = destinations[:16]
+            orphaned.sort(key=lambda item: dominant_ratio(
+                item[1].weight, item[1].length_unit, max_weight, max_length
+            ), reverse=True)
+            for index0, item in orphaned:
+                if not spend(len(destinations) + 1):
+                    return None
+                candidates = [
+                    target for target in destinations
+                    if changed_weights.get(target, weights[target]) + item.weight <= max_weight + 1e-6
+                    and changed_lengths.get(target, lengths[target]) + item.length_unit <= max_length + 1e-6
+                ]
+                if not candidates:
+                    return None
+                target = max(candidates, key=lambda index1: dominant_ratio(
+                    changed_weights.get(index1, weights[index1]) + item.weight,
+                    changed_lengths.get(index1, lengths[index1]) + item.length_unit,
+                    max_weight, max_length,
+                ))
+                boxes = working(target)
+                if boxes is None:
+                    return None
+                boxes.append((index0, item))
+                changed_weights[target] += item.weight
+                changed_lengths[target] += item.length_unit
+                changed_weights[source] -= item.weight
+                changed_lengths[source] -= item.length_unit
+            orphaned_indices = {index0 for index0, _ in orphaned}
+            source_boxes[:] = [item for item in source_boxes if item[0] not in orphaned_indices]
+
+        if not spend(sum(len(boxes) for boxes in changes.values())):
+            return None
+        if not all(feasible(boxes) for boxes in changes.values()):
+            return None
+        for sc_index, boxes in changes.items():
+            result[sc_index] = boxes
+            weights[sc_index] = changed_weights[sc_index]
+            lengths[sc_index] = changed_lengths[sc_index]
+            if any(get_public_box_type(item.box_type) == 'Person' and owner in item.owners
+                   for _, item in boxes):
+                owner_trains[owner].add(sc_index)
+            else:
+                owner_trains[owner].discard(sc_index)
+        return [updated_people.get(entry[1], entry) for entry in entries if entry[1] != original_index]
+
+    for entries in ordered_groups:
+        capacity = int(entries[0][2].max_capacity)
+        if capacity <= 0:
+            continue
+        minimum = (sum(entry[3] for entry in entries) + capacity - 1) // capacity
+        while len(entries) > minimum and spend(len(entries)):
+            donors = sorted(entries, key=lambda entry: (lengths[entry[0]], entry[3], entry[1]))
+            for donor in donors:
+                compacted = try_remove(donor, entries)
+                if compacted is not None:
+                    entries = compacted
+                    break
+            else:
+                break
+    return [boxes for boxes in result if boxes]
+
+
 def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
     task_id = ''
     current_organization_id = None
@@ -1557,6 +1836,8 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                 raise AlgorithmError('人员箱拆分失败：拆分后的人员箱超过自身容量')
             return new_box
 
+        existing_person_plans = {}
+
         def split_person_boxes_for_hard_balance():
             """按预计SC需求为同一公司重分配人员箱。
 
@@ -1568,6 +1849,7 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
             物资/装备，该SC必须同时有该公司的人员。
             """
             nonlocal original_boxes, current_organization_id
+            probe_budget = {'work': 20000}
 
             def estimated_vehicle_count(indices):
                 """用二维Best-Fit-Decreasing估计这些箱子实际需要的SC数。
@@ -1684,7 +1966,7 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                 base, extra = divmod(int(total_count), int(box_count))
                 return [base + (1 if i < extra else 0) for i in range(box_count)]
 
-            def rebuild_company_person_boxes(cid0, person_idxs, target_count):
+            def rebuild_company_person_boxes(cid0, person_idxs, target_count, preview=False):
                 """按业务优先级重建人员箱，同时保持各箱型总人数不变。
 
                 - 硬座：允许按需求均分，并优先承担新增人员箱需求；
@@ -1766,6 +2048,8 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                     for count0 in desired:
                         rebuilt.append(clone_person_box_with_count(info['template'], count0))
 
+                if preview:
+                    return rebuilt
                 if desired_signature == current_signature:
                     return False
 
@@ -1791,6 +2075,7 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                             presence[cid0]['non_person'].append(idx)
                 return presence
 
+            company_order = None
             changed = True
             guard = 0
             while changed:
@@ -1801,7 +2086,17 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                     raise AlgorithmError('人员箱拆分次数异常，请检查输入数据')
 
                 presence = company_presence()
-                for cid0, parts in presence.items():
+                if company_order is None:
+                    hardseat_companies = {
+                        cid0 for cid0, parts in presence.items()
+                        if any(str(getattr(original_boxes[i], 'zhuang_zai', '')).strip() == '硬座'
+                               for i in parts['person'])
+                    }
+                    # 硬座优先，卧铺共用剩余试排预算。
+                    company_order = [cid0 for cid0 in presence if cid0 in hardseat_companies]
+                    company_order.extend(cid0 for cid0 in presence if cid0 not in hardseat_companies)
+                for cid0 in company_order:
+                    parts = presence[cid0]
                     current_organization_id = cid0
                     person_idxs = parts['person']
                     non_person_idxs = parts['non_person']
@@ -1811,6 +2106,8 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                             f'无法满足“含该公司物资/装备的SC必须有该公司人员”规则'
                         )
                     if not non_person_idxs:
+                        continue
+                    if cid0 in existing_person_plans:
                         continue
 
                     all_idxs = person_idxs + non_person_idxs
@@ -1840,6 +2137,39 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                             f'预计至少分布到{required_units}辆SC，但人员总数只有{total_people}，'
                             f'无法保证每辆含该公司物资/装备的SC都至少有1名该公司人员'
                         )
+                    minimum_person_boxes = max(len(person_idxs), required_by_weight, required_by_length)
+                    if required_units > minimum_person_boxes:
+                        for candidate_count in (minimum_person_boxes,):
+                            if 2 * candidate_count * len(non_person_idxs) > probe_budget['work']:
+                                break
+                            candidate_boxes = (
+                                [original_boxes[i] for i in person_idxs]
+                                if candidate_count == len(person_idxs)
+                                else rebuild_company_person_boxes(cid0, person_idxs, candidate_count, preview=True)
+                            )
+                            plan = _pack_with_existing_person_boxes(
+                                candidate_boxes, [original_boxes[i] for i in non_person_idxs],
+                                max_weight_per_sc, max_length_per_sc, probe_budget,
+                            )
+                            if plan is None:
+                                continue
+                            existing_person_plans[cid0] = plan
+                            if candidate_count != len(person_idxs):
+                                remove_set = set(person_idxs)
+                                first_index = min(person_idxs)
+                                new_original = []
+                                for idx0, box0 in enumerate(original_boxes):
+                                    if idx0 == first_index:
+                                        new_original.extend(candidate_boxes)
+                                    if idx0 not in remove_set:
+                                        new_original.append(box0)
+                                original_boxes[:] = new_original
+                                changed = True
+                            break
+                        if cid0 in existing_person_plans:
+                            if changed:
+                                break
+                            continue
                     target_person_boxes = max(len(person_idxs), required_units)
                     if rebuild_company_person_boxes(cid0, person_idxs, target_person_boxes):
                         changed = True
@@ -3349,6 +3679,15 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
                                 max_l - min_l <= max_length_per_sc * BALANCE_MAX_GAP_RATIO + 1e-6):
                             break
 
+                if best_chunks is None and cid in existing_person_plans:
+                    indices_by_box = {id(all_sub_containers[i]): i for i in all_indices}
+                    best_chunks = [
+                        make_unit([indices_by_box[id(box)] for box in group], forced_owners={cid})
+                        for group in existing_person_plans[cid]
+                    ]
+                    best_target_count = len(best_chunks)
+                    best_strategy = 'existing-person-plan'
+
                 # 快速启发式全部失败后，再进行精确可行性兜底。
                 # 这是修复“改变最大换长偶尔就能运行”的关键：不再把贪心死路当成数学无解。
                 if best_chunks is None:
@@ -4473,6 +4812,18 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
         for idx0, assign0 in enumerate(heuristic_assign):
             assigned_indices_by_vehicle[assign0].append(idx0)
 
+        sc_source_groups = [
+            [(original_index, original_boxes[original_index])
+             for index0 in indices for original_index in merge_map[index0]]
+            for indices in assigned_indices_by_vehicle
+        ]
+        sc_source_groups = _compact_redundant_person_boxes(
+            sc_source_groups, person_weight, max_weight_per_sc, max_length_per_sc,
+            company_yingji_name, clone_person_box_with_count,
+        )
+        total_sc_used = len(sc_source_groups)
+        res_data['data']['total_SC_used'] = total_sc_used
+
         for v in range(total_sc_used):
             sc_info = {
                 "SC_ID": f"SC_{v + 1:03d}",
@@ -4486,11 +4837,7 @@ def run_engine(raw_data: Dict[str, Any]) -> Dict[str, Any]:
             curr_l = 0.0
             has_mixed = False
 
-            merged_indices = assigned_indices_by_vehicle[v]
-            sc_source_boxes = []
-            for i in merged_indices:
-                for orig_idx in merge_map[i]:
-                    sc_source_boxes.append((orig_idx, original_boxes[orig_idx]))
+            sc_source_boxes = sc_source_groups[v]
 
             # 跨公司二次混装属于可选压缩。快速模式保留已经合规的原箱，既避免输出阶段
             # 再做一次大规模装箱，也杜绝尾数重算后箱数增加、反向造成SC超限。
